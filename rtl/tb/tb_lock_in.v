@@ -100,9 +100,12 @@ module tb_lock_in;
         slave_gate_seen = 0;
         repeat (600) @(posedge clk);        // accumulate in-band samples, no local wrap
         @(negedge clk); sync_reset = 1;      // one-cycle synchronised pulse
-        @(posedge clk);                      // DUT latches here
+        @(posedge clk);                      // DUT latches (snapshots) the gate here
         @(negedge clk); sync_reset = 0;
-        repeat (3) @(posedge clk);
+        // The magnitude datapath is now a 4-stage pipeline (WP-LOCKIN-PIPE): gate_done
+        // and error_count land 4 cycles after the snapshot above, not the same cycle.
+        // Wait with generous margin rather than assuming zero latency.
+        repeat (16) @(posedge clk);
         if (!slave_gate_seen) begin
             $display("FAIL: slave mode — sync_reset did not produce a gate_done");
             errors = errors + 1;

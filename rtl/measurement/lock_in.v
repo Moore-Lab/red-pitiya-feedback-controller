@@ -31,6 +31,32 @@
 // DEFAULT (ADC_FS == FABRIC_CLK == 125e6) => STROBE_DIV = 1 => a strobe every cycle =>
 // bit-identical to the original every-cycle accumulator (tb_lock_in still PASSES).
 //
+// MAGNITUDE PIPELINE (WP-LOCKIN-PIPE — pipelined for 125 MHz timing closure, Vivado xc7z020)
+// --------------------------------------------------------------------------------------------
+// P&R on the original (unpipelined) design reported the worst setup path as one long
+// combinational chain, all latched in the single gate_done cycle:
+//   acc_i/acc_q (64b) -> i_scaled/q_scaled (>>>16) -> abs (ai/aq) -> mx/mn (compare)
+//   -> mag = mx + (mn>>2) -> error_count/amplitude (clamp)
+// Data Path Delay 13.1 ns against an 8.0 ns / 125 MHz budget (WNS -5.19 ns). That chain
+// is now split into 4 REGISTERED stages. A single "valid" pulse is captured at the gate
+// boundary (latch_now) and shifted down the pipeline one register per stage, so
+// gate_done/error_count/amplitude/i_out/q_out all update TOGETHER, N=4 fabric-clock
+// cycles after the gate boundary that produced them:
+//   stage0->1 (@ latch_now): snapshot the scaled accumulators (acc_i/acc_q >>> 16) into
+//           i_scaled_p1/q_scaled_p1. acc_i/acc_q themselves are NOT pipelined — they
+//           restart immediately (same cycle, same values as before) so the next gate's
+//           integration is never delayed.
+//   stage1->2: abs() of the scaled I/Q into ai_p2/aq_p2 (i_scaled/q_scaled carried
+//           forward alongside for i_out/q_out).
+//   stage2->3: alpha-max-beta-min compare into mx_p3/mn_p3.
+//   stage3->4: mag = mx_p3 + (mn_p3>>2), registered straight into
+//           error_count/amplitude/i_out/q_out; gate_done pulses the same cycle.
+// Same values, same alpha-max-beta-min formula (beta=1/4), same 16-bit clamp, same NCO/
+// I-Q-accumulate/multi-board sync behavior — only the magnitude readout is delayed by a
+// fixed 4 cycles. The gate period is >=~100us (>=12500 fabric cycles @ 125 MHz), so 4
+// cycles of added magnitude latency is negligible; downstream PID/streaming still latch
+// on gate_done, which now arrives 4 cycles later but with all outputs consistent.
+//
 `ifndef ADC_FS
   `define ADC_FS 125000000
 `endif
@@ -82,19 +108,48 @@ module lock_in #(
     wire [31:0] gate_len = (gate_cycles == 0) ? 32'd1250000 : gate_cycles;
     reg  [31:0] gate_ctr;
 
-    // --- I/Q accumulators ---
+    // --- I/Q accumulators (unpipelined — restart the same cycle as the gate boundary) ---
     reg  signed [63:0] acc_i, acc_q;
     wire signed [63:0] prod_i = adc_sample * ref_cos;
     wire signed [63:0] prod_q = adc_sample * ref_sin;
 
-    // --- combinational magnitude of the current accumulators (scaled) ---
-    wire signed [63:0] i_scaled = acc_i >>> 16;
-    wire signed [63:0] q_scaled = acc_q >>> 16;
-    wire        [63:0] ai = i_scaled[63] ? -i_scaled : i_scaled;
-    wire        [63:0] aq = q_scaled[63] ? -q_scaled : q_scaled;
-    wire        [63:0] mx = (ai > aq) ? ai : aq;
-    wire        [63:0] mn = (ai > aq) ? aq : ai;
-    wire        [63:0] mag = mx + (mn >> 2);          // alpha-max-beta-min, beta=1/4
+    // ============================================================================
+    // Magnitude pipeline (4 registered stages — see header comment for the split).
+    // Each stage's data registers update every cycle (a free-running shift register);
+    // only the "valid" bit shifted alongside them is gated by latch_now, so the final
+    // stage (error_count/amplitude/i_out/q_out/gate_done) latches a real snapshot
+    // exactly once per gate, 4 cycles after the boundary that produced it.
+    // ============================================================================
+
+    // stage0: combinational scale of the LIVE accumulators, sampled into stage1
+    // registers only meaningfully at the gate boundary (latch_now)
+    wire signed [63:0] i_scaled0 = acc_i >>> 16;
+    wire signed [63:0] q_scaled0 = acc_q >>> 16;
+
+    // stage1 registers (the gate-boundary snapshot, valid the cycle after latch_now)
+    reg  signed [63:0] i_scaled_p1, q_scaled_p1;
+    reg                valid_p1;
+
+    // stage1 -> stage2 combinational abs
+    wire        [63:0] ai_c1 = i_scaled_p1[63] ? -i_scaled_p1 : i_scaled_p1;
+    wire        [63:0] aq_c1 = q_scaled_p1[63] ? -q_scaled_p1 : q_scaled_p1;
+
+    // stage2 registers
+    reg         [63:0] ai_p2, aq_p2;
+    reg  signed [63:0] i_scaled_p2, q_scaled_p2;
+    reg                valid_p2;
+
+    // stage2 -> stage3 combinational alpha-max-beta-min compare
+    wire        [63:0] mx_c2 = (ai_p2 > aq_p2) ? ai_p2 : aq_p2;
+    wire        [63:0] mn_c2 = (ai_p2 > aq_p2) ? aq_p2 : ai_p2;
+
+    // stage3 registers
+    reg         [63:0] mx_p3, mn_p3;
+    reg  signed [63:0] i_scaled_p3, q_scaled_p3;
+    reg                valid_p3;
+
+    // stage3 -> stage4 combinational sum (alpha-max-beta-min, beta=1/4)
+    wire        [63:0] mag_c3 = mx_p3 + (mn_p3 >> 2);
 
     // In slave mode the master's synchronised pulse (sync_reset) is the authoritative
     // gate boundary; the local timer free-runs only as a watchdog and never latches.
@@ -108,6 +163,11 @@ module lock_in #(
             acc_i <= 64'sd0; acc_q <= 64'sd0;
             gate_done <= 1'b0; error_count <= 32'sd0; amplitude <= 16'd0;
             i_out <= 32'sd0; q_out <= 32'sd0;
+            i_scaled_p1 <= 64'sd0; q_scaled_p1 <= 64'sd0; valid_p1 <= 1'b0;
+            ai_p2 <= 64'd0;       aq_p2 <= 64'd0;
+            i_scaled_p2 <= 64'sd0; q_scaled_p2 <= 64'sd0; valid_p2 <= 1'b0;
+            mx_p3 <= 64'd0;       mn_p3 <= 64'd0;
+            i_scaled_p3 <= 64'sd0; q_scaled_p3 <= 64'sd0; valid_p3 <= 1'b0;
         end else begin
             // free-running ADC-sample strobe divider
             stb_cnt <= (stb_cnt >= STROBE_DIV - 1) ? 16'd0 : stb_cnt + 16'd1;
@@ -123,22 +183,43 @@ module lock_in #(
             else
                 gate_ctr <= local_wrap ? 32'd0 : gate_ctr + 1'b1;
 
+            // --- I/Q accumulate / restart: UNCHANGED, same cycle as the gate boundary ---
             if (latch_now) begin
-                gate_done   <= 1'b1;
-                i_out       <= i_scaled[31:0];
-                q_out       <= q_scaled[31:0];
-                error_count <= mag[31:0];
-                amplitude   <= (mag > 64'd65535) ? 16'hFFFF : mag[15:0];
                 // restart the accumulator: seed with this sample's product if the
                 // gate boundary coincides with a valid ADC sample, else start clean
-                acc_i       <= adc_stb ? prod_i : 64'sd0;
-                acc_q       <= adc_stb ? prod_q : 64'sd0;
-            end else begin
-                gate_done <= 1'b0;
-                if (adc_stb) begin
-                    acc_i <= acc_i + prod_i;   // integrate only on ADC samples
-                    acc_q <= acc_q + prod_q;
-                end
+                acc_i <= adc_stb ? prod_i : 64'sd0;
+                acc_q <= adc_stb ? prod_q : 64'sd0;
+            end else if (adc_stb) begin
+                acc_i <= acc_i + prod_i;   // integrate only on ADC samples
+                acc_q <= acc_q + prod_q;
+            end
+
+            // --- magnitude pipeline: stage0 -> stage1 (snapshot @ latch_now) ---
+            i_scaled_p1 <= i_scaled0;
+            q_scaled_p1 <= q_scaled0;
+            valid_p1    <= latch_now;
+
+            // --- stage1 -> stage2 (abs) ---
+            ai_p2       <= ai_c1;
+            aq_p2       <= aq_c1;
+            i_scaled_p2 <= i_scaled_p1;
+            q_scaled_p2 <= q_scaled_p1;
+            valid_p2    <= valid_p1;
+
+            // --- stage2 -> stage3 (alpha-max-beta-min compare) ---
+            mx_p3       <= mx_c2;
+            mn_p3       <= mn_c2;
+            i_scaled_p3 <= i_scaled_p2;
+            q_scaled_p3 <= q_scaled_p2;
+            valid_p3    <= valid_p2;
+
+            // --- stage3 -> stage4 (mag + clamp), latched into the measurement outputs ---
+            gate_done <= valid_p3;
+            if (valid_p3) begin
+                error_count <= mag_c3[31:0];
+                amplitude   <= (mag_c3 > 64'd65535) ? 16'hFFFF : mag_c3[15:0];
+                i_out       <= i_scaled_p3[31:0];
+                q_out       <= q_scaled_p3[31:0];
             end
         end
     end
