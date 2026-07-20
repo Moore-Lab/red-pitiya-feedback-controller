@@ -70,10 +70,10 @@ module tb_pid_controller;
             update_pulse = 1;
             @(negedge clk);
             update_pulse = 0;
-            // PID is now 3-stage pipelined: control updates 3 clocks after
-            // update_pulse asserted. Wait through that pipeline before
-            // returning so the testbench sees the new value.
-            repeat (4) @(posedge clk);
+            // PID is now 4-stage pipelined: control updates 4 clocks after
+            // update_pulse asserted. Wait through that pipeline (+ a margin
+            // cycle) before returning so the testbench sees the new value.
+            repeat (5) @(posedge clk);
             #1;
         end
     endtask
